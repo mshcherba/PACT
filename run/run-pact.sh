@@ -53,10 +53,10 @@ migration_limit="${migration_limit:-4096}"
 bin_count="${bin_count:-20}"
 bin_width="${bin_width:-1000.0}"
 
-# --- Fast-tier size / split ratio (cgroup v2 memory.max) ---
+# --- Fast-tier size / split ratio ---
 # A tiering experiment must CONSTRAIN the fast tier (local DRAM), otherwise the
 # whole workload fits in DRAM and there is nothing to demote/promote. We cap the
-# workload's memory with a cgroup v2 memory.max so that only a fraction of its
+# workload's memory so that only a fraction of its
 # RSS fits in the fast tier and the rest spills to the slow (CXL-like) tier.
 #
 #   <workload>_rss   : the workload's peak RSS in MB (defined in workloads.sh)
@@ -64,12 +64,11 @@ bin_width="${bin_width:-1000.0}"
 #                      0.5 == a 1:1 split (half fast, half slow). Default 0.5.
 #   FAST_TIER_MB     : optional absolute override (MB); takes precedence over RSS*ratio.
 #
-# When neither <workload>_rss nor FAST_TIER_MB is set, the cgroup limit is
+# When neither <workload>_rss nor FAST_TIER_MB is set, the fast tier limit is
 # skipped (with a warning) and the run is uncapped (no enforced split).
 FAST_TIER_RATIO="${FAST_TIER_RATIO:-0.5}"
 rss_var="${WORKLOAD}_rss"
 workload_rss="${!rss_var:-}"
-CGROUP_NAME="${CGROUP_NAME:-pact_${WORKLOAD}}"
 
 # --- Environment Setup Flag ---
 # When "true", run full machine preparation (uncore frequency pinning + CXL
@@ -123,9 +122,10 @@ clean_up() {
     kill "${pid_vmstat:-}" 2>/dev/null || true
     kill "${pid_numastat:-}" 2>/dev/null || true
 
-    # Remove the workload cgroup (must have no live procs first).
-    if [ -n "${CGROUP_PATH:-}" ] && [ -d "$CGROUP_PATH" ]; then
-        sudo rmdir "$CGROUP_PATH" 2>/dev/null || true
+
+    if [ -n "${MEMHOG_PID:-}" ]; then
+        echo "  Killing memhog PID $MEMHOG_PID..."
+        sudo kill -9 $MEMHOG_PID 2>/dev/null || true
     fi
 
     echo "  Disabling demotion_enabled..."
@@ -205,15 +205,10 @@ touch "$OUTDIR/vmstat.txt"
 done) &
 pid_vmstat=$!
 
-# --- Phase 2b: Fast-tier limit via cgroup v2 (the split ratio) ---
-# Cap the workload's fast-tier (local DRAM) footprint with a cgroup v2
-# memory.high. We use memory.high (a SOFT limit) not memory.max (HARD): under
-# memory.high the kernel reclaims/demotes the excess to the slow NUMA tier,
-# whereas a hard memory.max with no demotion path OOM-kills the workload. PACT
-# then migrates pages between tiers (cold->slow, hot->fast). A generous
-# memory.max headroom is kept so a transient spike can't OOM the run.
-# Skipped if no RSS/limit is known.
-CGROUP_PATH=""
+# --- Phase 2b: Fast-tier physical capacity limit via memhog ---
+# We physically consume the excess capacity on Node 0. This forces the kernel 
+# to seamlessly fall back to Node 1 via NUMA fallback, effectively simulating 
+# a hardware-constrained fast tier without relying on software limits.
 fast_tier_mb=""
 if [ -n "${FAST_TIER_MB:-}" ]; then
     fast_tier_mb="$FAST_TIER_MB"
@@ -221,25 +216,29 @@ elif [ -n "$workload_rss" ]; then
     # fast_tier_mb = workload_rss * FAST_TIER_RATIO  (awk for float ratio)
     fast_tier_mb=$(awk -v r="$workload_rss" -v f="$FAST_TIER_RATIO" 'BEGIN{printf "%d", r*f}')
 fi
+
 if [ -n "$fast_tier_mb" ] && [ "$fast_tier_mb" -gt 0 ]; then
-    CGROUP_PATH="/sys/fs/cgroup/${CGROUP_NAME}"
-    echo "=== Phase 2b: fast-tier cgroup ${CGROUP_NAME}: memory.high=${fast_tier_mb}MB"
-    echo "    (workload_rss=${workload_rss:-?}MB, FAST_TIER_RATIO=${FAST_TIER_RATIO})"
-    sudo mkdir -p "$CGROUP_PATH"
-    # Ensure the memory controller is delegated to the new cgroup's level.
-    echo "+memory" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null 2>&1 || true
-    # Soft cap drives reclaim/demotion of the excess to the slow tier:
-    echo $(( fast_tier_mb * 1024 * 1024 )) | sudo tee "$CGROUP_PATH/memory.high" >/dev/null
-    # Keep memory.max generous (RSS + 25% headroom) so a spike can't OOM:
-    if [ -n "$workload_rss" ]; then
-        echo $(( (workload_rss + workload_rss / 4) * 1024 * 1024 )) | \
-            sudo tee "$CGROUP_PATH/memory.max" >/dev/null 2>&1 || true
+    echo "=== Phase 2b: fast-tier physical limit via memhog ==="
+    echo "    (target fast_tier=${fast_tier_mb}MB)"
+    if [ "$fast_tier_mb" -gt 0 ]; then
+        echo "    Hogging memory on Node 0 to leave exactly ${fast_tier_mb}MB free..."
+        sudo numactl --membind=0 ./memhog $fast_tier_mb >"$OUTDIR/memhog.log" 2>&1 &
+        MEMHOG_PID=$!
+        while ! grep -q "Sleeping forever" "$OUTDIR/memhog.log" 2>/dev/null; do
+            if ! ps -p "$MEMHOG_PID" >/dev/null 2>&1; then
+                echo "    Error: memhog failed or crashed!"
+                cat "$OUTDIR/memhog.log"
+                exit 1
+            fi
+            sleep 0.5
+        done
+        echo "    Node 0 free memory is now: $(numactl -H | awk '/node 0 free:/ {print $4}')MB"
     fi
-    echo "    memory.high = $(cat "$CGROUP_PATH/memory.high" 2>/dev/null) bytes"
 else
     echo "WARNING: no <workload>_rss or FAST_TIER_MB set — running UNCAPPED"
     echo "         (no enforced fast/slow split; PACT may have nothing to migrate)."
 fi
+
 
 # --- Phase 3: Launch Workload ---
 echo "=== Phase 3: Launching workload ==="
@@ -253,22 +252,25 @@ fi
 # CPU-pin the workload but deliberately do NOT --membind it: PACT is the page
 # placer. The workload's data is pre-faulted onto the slow tier in Phase 1
 # (vmtouch --membind 1) and PACT promotes hot pages up; binding memory here
-# would defeat the experiment. Memory is capped by the cgroup above (Phase 2b).
+# would defeat the experiment. Memory is physically capped (Phase 2b).
 numactl_args="numactl -C ${cpus} --"
 echo "  Executing: ${workload_cmd}"
 
-# Launch inside the fast-tier cgroup (if any): the subshell adds its own PID to
-# cgroup.procs before exec'ing the workload, so all the workload's memory is
-# accounted against memory.max.
-if [ -n "$CGROUP_PATH" ]; then
-    OMP_NUM_THREADS=${omp_threads} bash -c '
-        echo $$ | sudo tee '"$CGROUP_PATH"'/cgroup.procs >/dev/null
-        exec '"${workload_cmd}"'' >"$OUTDIR/workload.output" 2>&1 &
-else
-    OMP_NUM_THREADS=${omp_threads} eval "${workload_cmd}" >"$OUTDIR/workload.output" 2>&1 &
-fi
+OMP_NUM_THREADS=${omp_threads} eval "${workload_cmd}" >"$OUTDIR/workload.output" 2>&1 &
 WORKLOAD_PID=$!
-sleep 2
+ready_string_var="${WORKLOAD}_ready_string"
+ready_string="${!ready_string_var:-}"
+if [ -n "$ready_string" ]; then
+    echo "  Waiting for initialization to complete ('$ready_string')..."
+    while ! grep -q "$ready_string" "$OUTDIR/workload.output" 2>/dev/null; do
+        if ! ps -p "$WORKLOAD_PID" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+else
+    sleep 2
+fi
 
 if ! ps -p "$WORKLOAD_PID" >/dev/null 2>&1; then
     echo "Error: Workload (PID $WORKLOAD_PID) exited immediately"

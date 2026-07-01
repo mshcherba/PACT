@@ -37,6 +37,7 @@ bc_kron_8t_rss=5070
 bc_kron_8t_vmtouch_file="${GAPBS_GRAPH_DIR}/kron.sg"
 bc_kron_8t_omp_threads=8
 bc_kron_8t_workload_cmd="\$numactl_args ${GAPBS_DIR}/bc -f ${GAPBS_GRAPH_DIR}/kron.sg -i4 -n4"
+bc_kron_8t_ready_string="Graph has"
 
 # --- bc_kron_4t : same workload, 4 threads
 bc_kron_4t_pname="bc"
@@ -44,6 +45,7 @@ bc_kron_4t_rss=5070
 bc_kron_4t_vmtouch_file="${GAPBS_GRAPH_DIR}/kron.sg"
 bc_kron_4t_omp_threads=4
 bc_kron_4t_workload_cmd="\$numactl_args ${GAPBS_DIR}/bc -f ${GAPBS_GRAPH_DIR}/kron.sg -i4 -n4"
+bc_kron_4t_ready_string="Graph has"
 
 # --- bwaves_8t : SPEC CPU 2017 603.bwaves_s, 8 threads
 bwaves_8t_pname="speed_bwaves_base.mytest-m64"
